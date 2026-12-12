@@ -14,8 +14,9 @@ uv run pytest
 uv run pytest tests/unit/test_sql_safety.py
 uv run pytest tests/unit/test_agent_loop.py -k "followup"
 
-# Lint (the CI gate). Only rules E4/E7/E9/F; scripts/ and examples/ are excluded
-ruff check .
+# Lint (the CI gate). Only rules E4/E7/E9/F; scripts/ and examples/ are excluded.
+# ruff is not in the venv; run CI's pinned version through uvx
+uvx ruff@0.17.3 check .
 
 # Dev server on :8000 with auto-reload of api/ and core/. Uses .env (frees port 8000 from the launchd service)
 ./start_server.sh
@@ -39,7 +40,7 @@ Tests must not call a real LLM or database. CI sets `MODEL_PROVIDER=ollama` and 
 
 Both paths share `NLPEngine._prepare_context()`, which runs example RAG (`core/data/rag_store.py`, Chroma in `rag_db/`) and schema RAG/pruning (`core/data/schema_rag.py` + `core/domain/schema_pruning.py`, Chroma in `schema_rag_db/`, `SCHEMA_STRATEGY=pruned|full`). The schema denylist hides backup, audit, token and PII tables from the prompt. Response shaping is deterministic, never LLM-based: `core/viz/column_meta.py` builds the column metadata and summary (ADR 0004), and `core/viz/viz_recommender.py` picks the chart kind and axes (ADR 0008, ADR 0015; it uses an LLM only if `ENABLE_INTELLIGENT_VIZ`).
 
-**SQL safety** (`core/domain/sql_safety.py`): parses with sqlglot, allows reads only, injects a LIMIT (`MAX_SQL_LIMIT`, default 500) and checks tables against the allowlist. The DB role is also read-only (ADR 0001). The dialect always comes from the datasource engine, not from the client.
+**SQL safety** (`core/domain/sql_safety.py`): parses with sqlglot and allows reads only. It forces a plain-integer LIMIT (`MAX_SQL_LIMIT`, default 500; `LIMIT ALL`, subqueries and `FETCH` are replaced) and rejects dangerous functions (`pg_sleep*`, `set_config`, …) and tables from other schemas, then checks tables against the allowlist. At execution time, `core/data/database.py` adds two more guards: `create_readonly_engine` re-applies `SQL_TIMEOUT_SECONDS` on every pool checkout, and `run_select` never reads more than the row cap. Execute SQL through `run_select`, not `pd.read_sql`. The DB role is also read-only (ADR 0001). The dialect always comes from the datasource engine, not from the client.
 
 **Domain profiles** (`profiles/<name>/`, loaded by `core/profiles.py`, chosen by `DOMAIN_PROFILE`) are where datasource-specific knowledge lives. Each has `hints.md`, `examples.json` (few-shot RAG corpus), `schema_mappings.json` and `table_notes.json`. `sts` is the production profile, `demo` is the SQLite sample and `receipt_sample` is legacy. Support for a new database is added as a new profile plus an evaluation, not as runtime switching (ADR 0011). Examples sync into Chroma only at startup, so restart after editing a profile.
 
