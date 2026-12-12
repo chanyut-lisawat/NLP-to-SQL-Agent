@@ -11,6 +11,7 @@ from api.dependencies import get_state_manager, get_nlp_engine, GlobalStateManag
 from api.errors import public_message
 from core.services.engine import NLPEngine
 from core.services.agent import AgentTurnResult
+from core.services.history_service import LOG_WRITE_LOCK
 from core.domain.schema_utils import get_database_schema
 from core.viz.column_meta import describe_result
 from core.profiles import load_table_notes
@@ -25,14 +26,12 @@ import time
 from datetime import datetime
 import os
 import asyncio
-import threading
 
 router = APIRouter()
 
 # --- Helper: Logging ---
 LOG_FILE_JSONL = "query_logs.jsonl"
 LOG_FILE_CSV = "query_logs.csv"
-_LOG_WRITE_LOCK = threading.Lock()
 
 def log_query_to_file(
     question, sql, status, error_msg="", duration=0, dialect="sqlite", retry_count=0,
@@ -44,8 +43,8 @@ def log_query_to_file(
     if tables_used is None:
         tables_used = []
 
-    # Keep the two-file write serialized in-process to reduce interleaving risk.
-    with _LOG_WRITE_LOCK:
+    # Same lock as the feedback rewrite, so neither can drop the other's write.
+    with LOG_WRITE_LOCK:
         # 1. JSONL Logging (Rich Data)
         entry = {
             "log_id": log_id,
