@@ -59,6 +59,7 @@ Only demo mode mounts `api/demo_routes.py` (`/api/demo/connect` for runtime data
 
 - Use the vocabulary in `CONTEXT.md` (Consumer, Datasource, Domain profile, Turn, Answer, Result, Clarification, Refusal, Entity label, Analysis, …). Read the relevant ADRs in `docs/adr/` before changing an area, and say so explicitly if a change contradicts one.
 - The `/api/query` response envelope is a contract with Consumers (ADR 0003). Changes must be additive.
+- Never return `str(exception)` to a caller. Pass it through `public_message(code, detail, request_id)` in `api/errors.py`, which logs the detail and returns a fixed Thai message outside the demo UI.
 - Git commits: do not add a `Co-Authored-By: Claude …` trailer (or any Claude attribution line) to commit messages. Follow the existing Conventional Commits style (`docs: …`, `fix(web): …`).
 
 ## Agent skills
