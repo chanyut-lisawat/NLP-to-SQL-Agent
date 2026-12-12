@@ -3,9 +3,15 @@ Service for managing query history logs.
 """
 import json
 import os
+import threading
 from typing import List, Optional
 
 from core.domain.history_models import HistoryEntry
+
+# Serialises every write to the query log: the per-query append in
+# api/routes.py and the whole-file rewrite in update_feedback(). Without it, a
+# query logged during a rewrite is lost when the rewritten copy replaces the file.
+LOG_WRITE_LOCK = threading.Lock()
 
 
 class HistoryService:
@@ -113,6 +119,10 @@ class HistoryService:
 
     def update_feedback(self, log_id: str, feedback: str, feedback_text: str = None) -> bool:
         """Update feedback for a history entry."""
+        with LOG_WRITE_LOCK:
+            return self._rewrite_with_feedback(log_id, feedback, feedback_text)
+
+    def _rewrite_with_feedback(self, log_id: str, feedback: str, feedback_text: str = None) -> bool:
         if not os.path.isfile(self.history_file):
             return False
 

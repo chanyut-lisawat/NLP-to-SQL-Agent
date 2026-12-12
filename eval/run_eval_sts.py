@@ -16,7 +16,6 @@ import argparse
 import asyncio
 import json
 import os
-import statistics
 import sys
 import time
 from datetime import datetime
@@ -85,9 +84,7 @@ def main():
     from sqlalchemy import create_engine
     from core.services.engine import NLPEngine
     from core.config import settings
-    from eval.scoring import (
-        relaxed_match, result_sets_match, score_sql_row, turn_result_fields,
-    )
+    from eval.scoring import score_sql_row, summarize, turn_result_fields
 
     bench = json.load(open(os.path.join(ROOT, args.benchmark), encoding="utf-8"))
     questions = bench["questions"][: args.limit] if args.limit else bench["questions"]
@@ -95,8 +92,7 @@ def main():
     # ADR 0007 quota gate (ticket #17): a drifted set refuses to run — balance
     # cannot silently decay. The FULL set is checked, so --limit smoke runs of a
     # balanced set stay legal.
-    from eval.scoring import check_quota_gate, domain_of, score_answer_type
-    from eval.distribution_audit import CATEGORY_BUCKETS, bucket_for
+    from eval.scoring import check_quota_gate, score_answer_type
     if not args.skip_quota_gate:
         examples = json.load(open(os.path.join(ROOT, "data", "corpus", "TEXT_TO_SQL_STS_RAG_EXAMPLES.json"),
                                   encoding="utf-8"))["examples"]
@@ -223,13 +219,7 @@ def main():
         except Exception as e:
             rec["error"], rec["error_class"] = f"gold error: {e}", "gold_error"
             return rec
-        rec["ex_pass"] = result_sets_match(gold_df, pred_df)
-        rec["ex_pass_relaxed"] = rec["ex_pass"] or relaxed_match(gold_df, pred_df)
-        rec["grain_ok"] = rec["ex_pass"] or (pred_df.shape[0] == gold_df.shape[0])
-        rec["first_try"] = rec["ex_pass"] and retry == 0
-        if not rec["ex_pass"]:
-            rec["error_class"] = "wrong_grain" if not rec["grain_ok"] else (
-                "cols_only" if rec["ex_pass_relaxed"] else "wrong_result")
+        score_sql_row(rec, gold_df, pred_df, retry=retry)
         if args.verbose:
             print(f"  [{rec['id']}] {'PASS' if rec['ex_pass'] else rec['error_class']} "
                   f"gold={gold_df.shape[0]}r pred={pred_df.shape[0]}r {rec['duration_sec']}s")
@@ -260,45 +250,6 @@ def main():
     results = asyncio.run(run_all())
     elapsed = round(time.time() - t_start, 1)
 
-    def rate(rows, key):
-        return round(sum(1 for r in rows if r[key]) / len(rows), 3) if rows else 0.0
-    def block(rows):
-        durs = [r["duration_sec"] for r in rows]
-        errs = {}
-        for r in rows:
-            if r["error_class"]:
-                errs[r["error_class"]] = errs.get(r["error_class"], 0) + 1
-        return {
-            "n": len(rows),
-            "sql_validity": rate(rows, "sql_valid"),
-            "executability": rate(rows, "executable"),
-            "execution_accuracy": rate(rows, "ex_pass"),
-            "execution_accuracy_relaxed": rate(rows, "ex_pass_relaxed"),
-            "first_try_success": rate(rows, "first_try"),
-            "grain_correct": rate(rows, "grain_ok"),
-            "p50_latency": round(statistics.median(durs), 2) if durs else 0,
-            "p95_latency": round(sorted(durs)[max(0, round(len(durs) * 0.95) - 1)], 2) if durs else 0,
-            "error_classes": errs,
-        }
-
-    # ADR 0007: SQL-shaped and answer-type questions are scored on different
-    # axes — SQL stats never mix answer-type rows into their rates.
-    sql_rows = [r for r in results if not r.get("expected_type")]
-    at_rows = [r for r in results if r.get("expected_type")]
-
-    def at_block(rows):
-        n = len(rows)
-        passed = sum(1 for r in rows if r.get("at_pass"))
-        return {"n": n, "pass": passed,
-                "pass_rate": round(passed / n, 3) if n else 0.0}
-
-    def bucket_of_rec(r):
-        return bucket_for(r["category"]) or r["category"]
-
-    domains = {}
-    for q in bench["questions"]:
-        domains[domain_of(q)] = domains.get(domain_of(q), 0) + 1
-
     report = {
         "model": f"{provider}/{model_id}",
         "engine": args.engine,
@@ -307,20 +258,7 @@ def main():
                    "schema_strategy": settings.SCHEMA_STRATEGY},
         "elapsed_sec": elapsed,
         "questions_total": len(results),
-        "overall": block(sql_rows),
-        "answer_type": {
-            "expected_clarification": at_block([r for r in at_rows
-                                                if r["expected_type"] == "clarification"]),
-            "expected_refusal": at_block([r for r in at_rows
-                                          if r["expected_type"] == "refusal"]),
-        },
-        "by_bucket": {b: block([r for r in sql_rows if bucket_of_rec(r) == b])
-                      for b in CATEGORY_BUCKETS},
-        "by_source_tag": {tag: block([r for r in sql_rows if r["source_tag"] == tag])
-                          for tag in sorted({r["source_tag"] for r in sql_rows})},
-        "by_category": {cat: block([r for r in sql_rows if r["category"] == cat])
-                        for cat in sorted({r["category"] for r in sql_rows})},
-        "domain_coverage": dict(sorted(domains.items())),
+        **summarize(results, bench["questions"]),
         "results": results,
     }
 

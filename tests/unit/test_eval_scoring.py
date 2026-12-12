@@ -15,7 +15,11 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
 sys.path.insert(0, ROOT)
 
 from eval.distribution_audit import bucket_for
-from eval.scoring import check_quota_gate, domain_of, score_answer_type
+import pandas as pd
+
+from eval.scoring import (
+    check_quota_gate, domain_of, relaxed_match, result_sets_match, score_answer_type,
+)
 
 GOLDEN = json.load(open(os.path.join(ROOT, "eval/benchmark_sts.json"), encoding="utf-8"))["questions"]
 EXAMPLES = json.load(open(os.path.join(ROOT, "data", "corpus", "TEXT_TO_SQL_STS_RAG_EXAMPLES.json"), encoding="utf-8"))["examples"]
@@ -112,6 +116,76 @@ class TestDomainCoverage(unittest.TestCase):
     def test_every_real_question_resolves_to_a_domain(self):
         for q in GOLDEN:
             self.assertTrue(domain_of(q), q["id"])
+
+
+
+class TestStrictMatch(unittest.TestCase):
+    """Strict EX compares the answer, not the layout: row and column order are
+    free, values must match exactly (ERROR_ANALYSIS.md, group A)."""
+
+    GOLD = pd.DataFrame({"grade": ["ป.1", "ป.2"], "n": [10, 12], "gpa": [3.1, 2.9]})
+
+    def test_same_result_matches(self):
+        self.assertTrue(result_sets_match(self.GOLD, self.GOLD.copy()))
+
+    def test_column_order_does_not_matter(self):
+        self.assertTrue(result_sets_match(self.GOLD, self.GOLD[["gpa", "grade", "n"]]))
+
+    def test_row_order_does_not_matter(self):
+        self.assertTrue(result_sets_match(self.GOLD, self.GOLD.iloc[::-1]))
+
+    def test_a_wrong_value_still_fails(self):
+        wrong = self.GOLD.assign(n=[10, 13])
+        self.assertFalse(result_sets_match(self.GOLD, wrong[["gpa", "grade", "n"]]))
+
+    def test_an_extra_column_still_fails(self):
+        self.assertFalse(result_sets_match(self.GOLD, self.GOLD.assign(extra=[1, 2])))
+
+    def test_repeated_column_names_are_handled(self):
+        gold = pd.DataFrame([[1, 2], [3, 4]], columns=["count", "count"])
+        self.assertTrue(result_sets_match(gold, gold.iloc[:, ::-1]))
+        self.assertFalse(result_sets_match(gold, pd.DataFrame([[1, 2], [3, 5]], columns=["count", "count"])))
+
+    def test_values_in_the_wrong_rows_still_fail(self):
+        # Same column contents, but n is paired with the wrong grade.
+        swapped = self.GOLD.assign(n=[12, 10])
+        self.assertFalse(result_sets_match(self.GOLD, swapped))
+
+
+
+class TestRelaxedMatch(unittest.TestCase):
+    """Relaxed EX: the same answer up to one added or dropped column per side,
+    with every row still pairing the same values."""
+
+    GOLD = pd.DataFrame({"grade_id": [11, 101, 111], "grade": ["อ.1", "ป.1", "ม.1"],
+                         "n": [363, 423, 422]})
+
+    def test_dropped_id_column_passes(self):
+        # student_current_count_by_grade: right counts, no id column.
+        pred = pd.DataFrame({"grade": ["ป.1", "ม.1", "อ.1"], "n": [423, 422, 363]})
+        self.assertTrue(relaxed_match(self.GOLD, pred))
+
+    def test_added_label_column_passes(self):
+        self.assertTrue(relaxed_match(self.GOLD, self.GOLD.assign(school="A")))
+
+    def test_wrong_count_fails(self):
+        pred = pd.DataFrame({"grade": ["ป.1", "ม.1", "อ.1"], "n": [423, 999, 363]})
+        self.assertFalse(relaxed_match(self.GOLD, pred))
+
+    def test_counts_paired_with_the_wrong_label_fail(self):
+        pred = pd.DataFrame({"grade": ["ป.1", "ม.1", "อ.1"], "n": [363, 422, 423]})
+        self.assertFalse(relaxed_match(self.GOLD, pred))
+
+    def test_a_swapped_metric_fails(self):
+        pred = self.GOLD.drop(columns="n").assign(avg=[12.1, 14.1, 14.07])
+        self.assertFalse(relaxed_match(self.GOLD, pred))
+
+    def test_dropping_the_metric_from_a_two_column_answer_fails(self):
+        gold = pd.DataFrame({"grade": ["ป.1", "ม.1"], "n": [1, 2]})
+        self.assertFalse(relaxed_match(gold, gold[["grade"]]))
+
+    def test_row_count_must_match(self):
+        self.assertFalse(relaxed_match(self.GOLD, self.GOLD.iloc[:2]))
 
 
 if __name__ == "__main__":

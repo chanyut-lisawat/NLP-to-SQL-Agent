@@ -1,5 +1,4 @@
 import time
-import pandas as pd
 import asyncio
 from types import SimpleNamespace
 from langchain_core.prompts import PromptTemplate
@@ -8,8 +7,9 @@ from sqlalchemy.engine import Engine
 import logging
 
 # Core Imports
+from core.data.database import run_select
 from core.data.rag_store import create_example_store
-from core.domain.sql_safety import validate_and_sanitize_sql
+from core.domain.sql_safety import PIIBlockedError, validate_and_sanitize_sql
 from core.domain.schema_utils import (
     get_database_schema,
     smart_filter_schema,
@@ -19,6 +19,8 @@ from core.domain.schema_utils import (
 from core.data.schema_rag import create_schema_rag, datasource_key, SchemaRAG
 from core.config import settings
 from core.profiles import load_hints as load_profile_hints, examples_path as profile_examples_path
+from core.profiles import load_table_notes
+from core.services.data_knowledge import pii_guard
 from core.viz.viz_recommender import create_viz_service, VizService
 from core.utils.common import clean_sql_response
 
@@ -401,6 +403,7 @@ SQL:"""
 
         # Use cached table list
         all_tables = bundle.all_tables
+        guard = pii_guard(load_table_notes(settings.DOMAIN_PROFILE), bundle.raw_tables)
 
         # Lazy: full_schema_text only computed if a retry actually needs it
         full_schema_text = self._full_schema_text_cache if self._full_schema_text_cache else None
@@ -412,12 +415,13 @@ SQL:"""
                     sql,
                     dialect=dialect,
                     max_limit=max_limit,
-                    allowed_tables=all_tables
+                    allowed_tables=all_tables,
+                    **guard,
                 )
                 sql = safe_sql_obj.sql
 
                 # Execution - wrap in thread to not block event loop
-                df = await asyncio.to_thread(pd.read_sql, sql, engine)
+                df = await asyncio.to_thread(run_select, engine, sql, max_limit)
 
                 # Convert DF to dict for JSON serialization
                 result_data = df.to_dict(orient='records')
@@ -427,6 +431,13 @@ SQL:"""
                 logger.info(f"VIZ_DEBUG: chart={viz_config.get('chart_type')}, x={viz_config.get('x_col')}, y={viz_config.get('y_col')}, series={viz_config.get('series_col')}")
 
                 return sql, result_data, None, attempt, viz_config, rag_count
+
+            except PIIBlockedError as e:
+                # ADR 0016: not a mistake to self-correct. Retrying would only
+                # coax the model into answering a personal-data request some
+                # other way; the one-shot path has no Refusal, so fail it.
+                logger.info("Attempt %s refused personal data: %s", attempt, e)
+                return sql, None, str(e), attempt, None, rag_count
 
             except Exception as e:
                 error_msg = str(e)

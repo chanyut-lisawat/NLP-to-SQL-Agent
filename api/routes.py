@@ -8,8 +8,10 @@ from api.schemas import (
     FeedbackRequest
 )
 from api.dependencies import get_state_manager, get_nlp_engine, GlobalStateManager
+from api.errors import public_message
 from core.services.engine import NLPEngine
 from core.services.agent import AgentTurnResult
+from core.services.history_service import LOG_WRITE_LOCK
 from core.domain.schema_utils import get_database_schema
 from core.viz.column_meta import describe_result
 from core.profiles import load_table_notes
@@ -24,14 +26,12 @@ import time
 from datetime import datetime
 import os
 import asyncio
-import threading
 
 router = APIRouter()
 
 # --- Helper: Logging ---
 LOG_FILE_JSONL = "query_logs.jsonl"
 LOG_FILE_CSV = "query_logs.csv"
-_LOG_WRITE_LOCK = threading.Lock()
 
 def log_query_to_file(
     question, sql, status, error_msg="", duration=0, dialect="sqlite", retry_count=0,
@@ -43,8 +43,8 @@ def log_query_to_file(
     if tables_used is None:
         tables_used = []
 
-    # Keep the two-file write serialized in-process to reduce interleaving risk.
-    with _LOG_WRITE_LOCK:
+    # Same lock as the feedback rewrite, so neither can drop the other's write.
+    with LOG_WRITE_LOCK:
         # 1. JSONL Logging (Rich Data)
         entry = {
             "log_id": log_id,
@@ -146,7 +146,8 @@ async def query_data(
         return QueryResponse(
             status="error", request_id=request_id, question=request.question,
             elapsed_ms=int(duration * 1000),
-            error=QueryError(code="EXEC_FAILED", message=str(e)),
+            error=QueryError(code="EXEC_FAILED",
+                             message=public_message("EXEC_FAILED", str(e), request_id)),
         )
 
     duration = time.time() - start_time
@@ -179,7 +180,7 @@ async def query_data(
         return QueryResponse(
             status="error", request_id=request_id, question=request.question,
             sql=sql or None, retry_count=retry_count, elapsed_ms=elapsed_ms,
-            error=QueryError(code=code, message=error),
+            error=QueryError(code=code, message=public_message(code, error, request_id)),
         )
 
     rows = data or []
@@ -260,7 +261,8 @@ async def _agent_envelope(
             status="error", request_id=request_id, question=request.question,
             answer_type="result", steps_used=result.steps_used,
             prep_ms=result.prep_ms, elapsed_ms=elapsed_ms,
-            error=QueryError(code=code, message=result.error_message or code),
+            error=QueryError(code=code, message=public_message(
+                code, result.error_message or code, request_id)),
         )
 
     if result.answer_type == "result":
@@ -347,8 +349,9 @@ async def query_data_stream(
             try:
                 result = await task
             except Exception as e:
+                message = public_message("INTERNAL", str(e), request_id)
                 yield (f"event: error\n"
-                       f"data: {json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n")
+                       f"data: {json.dumps({'error': message}, ensure_ascii=False)}\n\n")
                 return
             envelope = await _agent_envelope(request, request_id, start_time, result, dialect)
             yield f"event: envelope\ndata: {envelope.model_dump_json()}\n\n"
@@ -375,7 +378,7 @@ async def get_schema(state: GlobalStateManager = Depends(get_state_manager)):
         ]
         return SchemaResponse(tables=tables)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail=public_message("INTERNAL", str(e)))
 
 @router.get("/history", response_model=HistoryResponse)
 async def get_history(

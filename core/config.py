@@ -106,6 +106,9 @@ class Settings:
     # ===========================================================================
     MAX_SQL_LIMIT = 500            # จำนวนแถวสูงสุดที่อนุญาตให้ query ได้ (ป้องกัน DoS)
     MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))  # self-correction retries (0 = ปิด)
+    # Statement timeout applied on every pool checkout (0 = off). Re-applied per
+    # request so a query cannot lift it for later ones; SQLite gets one too.
+    SQL_TIMEOUT_SECONDS = int(os.getenv("SQL_TIMEOUT_SECONDS", "30"))
     
     # ===========================================================================
     # App Configuration (การตั้งค่าแอปพลิเคชัน)

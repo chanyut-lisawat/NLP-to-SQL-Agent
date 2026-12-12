@@ -7,7 +7,9 @@ import unittest
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../../")))
 
 from core.profiles import load_table_notes
-from core.services.data_knowledge import column_blocked, format_table_notes, is_identifier
+from core.services.data_knowledge import (
+    column_blocked, format_table_notes, is_identifier, pii_guard,
+)
 
 
 class TestGuards(unittest.TestCase):
@@ -55,6 +57,24 @@ class TestNotesFile(unittest.TestCase):
 
     def test_profile_without_notes_is_empty(self):
         self.assertEqual(load_table_notes("does_not_exist"), {})
+
+
+
+class TestPiiGuard(unittest.TestCase):
+    def test_columns_come_from_the_cached_schema(self):
+        g = pii_guard({}, {"Students": [{"name": "id"}, {"name": "phone"}]})
+        self.assertEqual(g["table_columns"]("students"), ["id", "phone"])
+        self.assertIsNone(g["table_columns"]("unknown"))
+
+    def test_unstructured_schema_skips_the_star_check(self):
+        g = pii_guard({}, {"schools": "schools(id, name)"})
+        self.assertIsNone(g["table_columns"]("schools"))
+
+    def test_predicate_uses_the_profile_pattern(self):
+        g = pii_guard({"_global": {"blocked_column_pattern": "nickname"}})
+        self.assertTrue(g["blocked_column"]("nickname"))
+        self.assertTrue(g["blocked_column"]("first_name"))
+        self.assertFalse(g["blocked_column"]("school_name"))
 
 
 if __name__ == "__main__":
