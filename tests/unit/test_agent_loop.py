@@ -628,6 +628,53 @@ class TestFollowUpShapeGuard(AgentLoopBase):
         self.assertIsNone(previous_turn_columns("เฉพาะนครปฐม", []))
 
 
+class TestBreakdownShapeGuard(AgentLoopBase):
+    """A breakdown question answered with one all-numeric row is an exploration
+    probe, not the breakdown (ERROR_ANALYSIS.md, group E). Sent back once."""
+
+    BREAKDOWN = "เคสที่ส่งต่อแยกตามประเภทหน่วยงาน มีกี่เคส"
+    PROBE = "SELECT COUNT(*) AS total, COUNT(id) AS with_name FROM schools"
+
+    def _ask(self, q, script):
+        self._wire(script)
+        return client.post("/api/query", json={"question": q, "history": []},
+                           headers={"X-API-Key": "test-secret"}).json()
+
+    def _tool_outputs(self):
+        return [m["content"] for m in self.llm.prompts[-1]
+                if isinstance(m, dict) and m.get("role") == "tool"]
+
+    def test_probe_row_is_sent_back_then_the_breakdown_is_accepted(self):
+        body = self._ask(self.BREAKDOWN, [
+            _ai_tool("run_sql", sql=self.PROBE),
+            _ai_final("result", "มี 1 รายการ"),
+            _ai_tool("run_sql", sql="SELECT name, COUNT(*) AS n FROM schools GROUP BY name"),
+            _ai_final("result", "บ้านห้วยทราย 1 เคส"),
+        ])
+        self.assertEqual(body["answer_type"], "result")
+        self.assertEqual([c["name"] for c in body["columns"]], ["name", "n"])
+        self.assertTrue(any("one ungrouped row of numbers" in o for o in self._tool_outputs()))
+
+    def test_second_attempt_is_accepted_so_the_turn_never_stalls(self):
+        body = self._ask(self.BREAKDOWN, [
+            _ai_tool("run_sql", sql=self.PROBE),
+            _ai_final("result", "มี 1 รายการ"),
+            _ai_final("result", "มี 1 รายการ"),
+        ])
+        self.assertEqual(body["answer_type"], "result")
+        self.assertEqual(body["steps_used"], 3)
+
+    def test_a_labelled_single_row_or_a_plain_count_is_not_checked(self):
+        body = self._ask(self.BREAKDOWN, [
+            _ai_tool("run_sql", sql="SELECT name, COUNT(*) AS n FROM schools GROUP BY name"),
+            _ai_final("result", "บ้านห้วยทราย 1 เคส")])
+        self.assertEqual(body["steps_used"], 2)  # one group is a valid breakdown
+        body = self._ask("มีโรงเรียนกี่แห่ง", [
+            _ai_tool("run_sql", sql=self.PROBE),
+            _ai_final("result", "มี 1 รายการ")])
+        self.assertEqual(body["steps_used"], 2)  # not a breakdown question
+
+
 class TestSafetyInsideRunSql(AgentLoopBase):
     def test_unsafe_sql_never_executes_and_loop_recovers(self):
         self._wire([

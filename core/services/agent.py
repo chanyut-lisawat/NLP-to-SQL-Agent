@@ -81,6 +81,14 @@ _ANALYSIS_QUESTION_RE = re.compile(
 _FOLLOWUP_FILTER_RE = re.compile(r"(ช่วยกรอง|กรองเฉพาะ|^\s*เฉพาะ|แล้วของ.+ล่ะ)")
 MAX_SHAPE_REPAIRS = 2
 
+# A question that asks for one row per group ("แยกตาม X", "มีอะไรบ้าง", "แต่ละ X").
+# Answered with a single ungrouped row of numbers only, the model has almost
+# always returned an exploration probe (record counts per table) instead of the
+# breakdown (eval/sts/ERROR_ANALYSIS.md, group E). Sent back once; a second
+# final_answer is accepted, since a breakdown can truly have one group.
+_BREAKDOWN_QUESTION_RE = re.compile(r"(แยกตาม|อะไรบ้าง|แต่ละ|เหตุผลอะไร|สาเหตุ|ปัจจัย)")
+_GROUP_BY_RE = re.compile(r"\bgroup\s+by\b", re.IGNORECASE)
+
 
 def previous_turn_columns(question: str, history: Optional[list]) -> Optional[List[str]]:
     """Column names the answer must keep, or None when this is not a narrowing
@@ -443,6 +451,7 @@ class _AgentSession:
         self.grounding_repairs: int = 0
         self.required_columns: Optional[List[str]] = None
         self.shape_repairs: int = 0
+        self.breakdown_repaired: bool = False
         self.table_notes: dict = load_table_notes(settings.DOMAIN_PROFILE)
         self.plan_steps: List[str] = []
         self.plan_accepted: bool = False
@@ -604,6 +613,25 @@ class _AgentSession:
                 "the PREVIOUS Turn's query (shown in the history) with only the new "
                 "filter added — same tables, same grouping, same columns — then call "
                 "final_answer again.")
+
+    def check_breakdown_shape(self) -> Optional[str]:
+        """Repair instruction when a breakdown question is about to be answered
+        with one all-numeric row; None when fine or already sent back once."""
+        df = self.executed_df
+        if (self.breakdown_repaired or df is None or len(df) != 1
+                or not _BREAKDOWN_QUESTION_RE.search(self.question or "")):
+            return None
+        if _GROUP_BY_RE.search(self.executed_sql or ""):
+            return None  # it did group: one row means the data has one group
+        if not all(pd.api.types.is_numeric_dtype(df[c]) for c in df.columns):
+            return None  # a labelled row is a real one-group answer
+        self.breakdown_repaired = True
+        return ("ERROR: the question asks for a breakdown (one row per group), but "
+                "the last query returned one ungrouped row of numbers: "
+                "that looks like an exploration probe, not the answer. Run the "
+                "breakdown query itself (GROUP BY the asked dimension, with its Thai "
+                "label first), then call final_answer again. If the data really has "
+                "a single group, call final_answer again unchanged.")
 
     def _shown_rows(self) -> list:
         """The rows the Consumer will display = the last executed query. The
@@ -865,7 +893,7 @@ async def run_agent_turn(
                     out = await session.tool_final_answer(
                         args.get("answer_type", ""), args.get("message", ""))
                     if out == "OK" and args.get("answer_type") == "result":
-                        shape = session.check_followup_shape()
+                        shape = session.check_followup_shape() or session.check_breakdown_shape()
                         if shape:
                             out = shape
                     if out == "OK" and args.get("answer_type") == "result":

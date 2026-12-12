@@ -23,7 +23,8 @@ matching table_notes.json's blocked_column_pattern can never appear in a result
 ### STS core semantics
 - **"นักเรียน" / "นักเรียนปัจจุบัน"** = the single active current enrollment. Join
   `student_current_enrollment_resolution` on `person_uuid` and `selected_student_uuid = student_term.student_uuid`
-  with `resolution_state = 'ACTIVE'`. Do NOT use `student_status_code = 10` as a substitute.
+  with `resolution_state = 'ACTIVE'`, and keep only schools with `school_status = 'ACTIVE'`.
+  Do NOT use `student_status_code = 10` as a substitute.
   Historical / "เคยเรียน" / "ทั้งหมดในประวัติ" questions are the exception — then count people with
   `COUNT(DISTINCT person_uuid)`.
 - One `student_term` row is an **enrollment** (`student_uuid`), not necessarily one person (`person_uuid`).
