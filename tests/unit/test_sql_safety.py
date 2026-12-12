@@ -285,5 +285,76 @@ class TestNoRawSqlFallback(unittest.TestCase):
         self.assertIn("re-rendered", str(ctx.exception))
 
 
+
+class TestPersonalDataNeverInTheResult(unittest.TestCase):
+    """ADR 0016: personal-data columns may filter, join, group and be counted,
+    but never come back in a result."""
+
+    COLUMNS = {
+        "students": ["id", "school_id", "first_name", "last_name", "phone"],
+        "schools": ["id", "name"],
+    }
+
+    def _check(self, sql):
+        from core.services.data_knowledge import pii_guard
+        tables = {t: [{"name": c} for c in cols] for t, cols in self.COLUMNS.items()}
+        return validate_and_sanitize_sql(
+            sql, dialect="postgres", max_limit=500, **pii_guard({}, tables))
+
+    def _blocked(self, sql):
+        from core.domain.sql_safety import PIIBlockedError
+        with self.assertRaises(PIIBlockedError):
+            self._check(sql)
+
+    def test_plain_name_column(self):
+        self._blocked("SELECT id, first_name FROM students")
+
+    def test_qualified_and_aliased(self):
+        self._blocked("SELECT s.first_name AS who FROM students s")
+
+    def test_wrapped_in_a_function(self):
+        self._blocked("SELECT CONCAT(first_name, ' ', last_name) FROM students")
+        self._blocked("SELECT LEFT(phone, 3) FROM students")
+
+    def test_aggregates_that_return_a_value(self):
+        self._blocked("SELECT MIN(first_name) FROM students")
+        self._blocked("SELECT school_id, STRING_AGG(first_name, ',') FROM students GROUP BY school_id")
+
+    def test_inside_a_subquery_or_cte(self):
+        self._blocked("SELECT x FROM (SELECT first_name AS x FROM students) t")
+        self._blocked("WITH c AS (SELECT phone FROM students) SELECT * FROM c")
+
+    def test_select_star_over_a_table_with_personal_data(self):
+        self._blocked("SELECT * FROM students")
+        self._blocked("SELECT s.* FROM students s JOIN schools sc ON sc.id = s.school_id")
+
+    def test_select_star_over_a_clean_table_passes(self):
+        self._check("SELECT * FROM schools")
+        self._check("SELECT sc.* FROM students s JOIN schools sc ON sc.id = s.school_id")
+
+    def test_count_is_allowed(self):
+        self._check("SELECT school_id, COUNT(DISTINCT first_name) FROM students GROUP BY school_id")
+
+    def test_filter_join_group_and_order_are_allowed(self):
+        self._check("SELECT school_id, COUNT(*) FROM students WHERE phone IS NULL "
+                    "GROUP BY school_id, last_name ORDER BY school_id")
+
+    def test_entity_labels_are_not_personal_data(self):
+        # ADR 0009: a school's name is the Entity label, not personal data.
+        self._check("SELECT sc.name, COUNT(*) FROM students s "
+                    "JOIN schools sc ON sc.id = s.school_id GROUP BY sc.name")
+
+    def test_profile_pattern_extends_the_default(self):
+        from core.domain.sql_safety import PIIBlockedError
+        from core.services.data_knowledge import pii_guard
+        notes = {"_global": {"blocked_column_pattern": "nickname"}}
+        with self.assertRaises(PIIBlockedError):
+            validate_and_sanitize_sql("SELECT nickname FROM students", dialect="postgres",
+                                      **pii_guard(notes))
+
+    def test_guard_is_off_unless_requested(self):
+        validate_and_sanitize_sql("SELECT first_name FROM students", dialect="postgres")
+
+
 if __name__ == '__main__':
     unittest.main()

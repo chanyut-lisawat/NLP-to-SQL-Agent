@@ -37,7 +37,7 @@ import pandas as pd
 from core.config import settings
 from core.data.database import run_select
 from core.profiles import load_hints, load_table_notes
-from core.domain.sql_safety import SQLSafetyError, validate_and_sanitize_sql
+from core.domain.sql_safety import PIIBlockedError, SQLSafetyError, validate_and_sanitize_sql
 from core.services.turn_digest import digest_block
 from core.services.data_knowledge import (
     SAMPLE_LIMIT,
@@ -45,6 +45,7 @@ from core.services.data_knowledge import (
     column_blocked,
     format_table_notes,
     is_identifier,
+    pii_guard,
 )
 from core.services.answer_grounding import (
     drop_ungrounded_sentences,
@@ -132,6 +133,14 @@ def _normalize_analysis(raw: Any) -> Optional[dict]:
 ANSWER_TYPES = ("result", "clarification", "refusal")
 
 _SAFETY_REJECTION_PREFIX = "SAFETY_REJECTED"
+# ADR 0016: a personal-data column in the result is refused in code. The reply
+# tells the model how to go on, so it neither loops on the same query nor
+# answers a personal-data request with an aggregate by accident.
+_PII_STEER = (
+    "If the question asks for personal data (names, contacts, ID numbers, "
+    "addresses, guardians, birth dates), call final_answer with answer_type "
+    "'refusal' and a Thai message that offers an aggregate alternative. "
+    "Otherwise rewrite the query without that column: return the id, or COUNT it.")
 
 AGENT_SYSTEM_PROMPT = """You are a Thai natural-language-to-SQL agent for an \
 aggregate analytics database. You answer ONE question per conversation Turn, \
@@ -540,7 +549,10 @@ class _AgentSession:
         try:
             safe = validate_and_sanitize_sql(
                 sql, dialect=self.dialect, max_limit=self.max_limit,
-                allowed_tables=self.bundle.all_tables)
+                allowed_tables=self.bundle.all_tables,
+                **pii_guard(self.table_notes, self.bundle.raw_tables))
+        except PIIBlockedError as e:
+            return f"{_SAFETY_REJECTION_PREFIX}: PII_BLOCKED — {e} {_PII_STEER}"
         except SQLSafetyError as e:
             # ADR 0006: the gate lives inside the tool; the model reads the
             # rejection and can correct itself, but nothing ever executes.

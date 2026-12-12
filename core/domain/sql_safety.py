@@ -11,7 +11,7 @@ Goals:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional, Sequence
 
 import sqlglot
 from sqlglot import exp
@@ -30,6 +30,10 @@ class SafeSQL:
 
 class SQLSafetyError(ValueError):
     pass
+
+
+class PIIBlockedError(SQLSafetyError):
+    """The query would return a personal-data column (ADR 0016)."""
 
 
 _DISALLOWED_NODE_TYPES: tuple[type[exp.Expression], ...] = (
@@ -153,6 +157,60 @@ def _reject_disallowed_functions(stmt: exp.Expression) -> None:
             raise SQLSafetyError(f"Function not allowed: {name}")
 
 
+def _direct_tables(select: exp.Select) -> dict:
+    """{alias_or_name (lower): table name} for tables read by this SELECT itself,
+    not by a subquery or CTE nested inside it."""
+    sources = {}
+    for table in select.find_all(exp.Table):
+        if table.find_ancestor(exp.Select) is select and table.name:
+            sources[(table.alias_or_name or table.name).lower()] = table.name
+    return sources
+
+
+def _under_count(column: exp.Column, projection: exp.Expression) -> bool:
+    """True when the column only feeds a COUNT in this projection. COUNT is the
+    one aggregate that can never return the value itself (MIN/MAX/STRING_AGG,
+    or SUM/AVG over a one-row group, can)."""
+    node = column.parent
+    while node is not None and node is not projection.parent:
+        if isinstance(node, exp.Count):
+            return True
+        node = node.parent
+    return False
+
+
+def _reject_blocked_output_columns(
+    stmt: exp.Expression,
+    blocked_column: Callable[[str], bool],
+    table_columns: Optional[Callable[[str], Optional[Sequence[str]]]],
+) -> None:
+    """Personal-data columns may filter, join, group and be counted, but never
+    appear in what a SELECT returns — at any nesting level, since an inner
+    projection is what an outer one reads."""
+    for select in stmt.find_all(exp.Select):
+        sources = None
+        for projection in select.expressions:
+            if projection.is_star:
+                if table_columns is None:
+                    continue
+                if sources is None:
+                    sources = _direct_tables(select)
+                qualifier = projection.table.lower() if isinstance(projection, exp.Column) else ""
+                tables = [sources[qualifier]] if qualifier in sources else (
+                    [] if qualifier else list(sources.values()))
+                for table in tables:
+                    hidden = [c for c in (table_columns(table) or []) if blocked_column(c)]
+                    if hidden:
+                        raise PIIBlockedError(
+                            f"SELECT * on {table} would return personal-data columns "
+                            f"({', '.join(hidden[:3])}); list the columns you need instead.")
+                continue
+            for column in projection.find_all(exp.Column):
+                if blocked_column(column.name) and not _under_count(column, projection):
+                    raise PIIBlockedError(
+                        f"Personal-data column not allowed in the result: {column.name}.")
+
+
 def _reject_foreign_schemas(stmt: exp.Expression, allowed_schemas: Iterable[str]) -> None:
     allowed = {s.lower() for s in allowed_schemas}
     for table in stmt.find_all(exp.Table):
@@ -171,6 +229,8 @@ def validate_and_sanitize_sql(
     max_limit: int = 500,
     allowed_tables: Optional[Sequence[str]] = None,
     allowed_schemas: Iterable[str] = DEFAULT_ALLOWED_SCHEMAS,
+    blocked_column: Optional[Callable[[str], bool]] = None,
+    table_columns: Optional[Callable[[str], Optional[Sequence[str]]]] = None,
 ) -> SafeSQL:
     """
     Validate SQL is safe (read-only) and return a sanitized SQL string.
@@ -182,6 +242,11 @@ def validate_and_sanitize_sql(
             and substituted when it is not a plain integer)
         allowed_tables: optional list of tables that query may reference
         allowed_schemas: schemas a qualified table name may use
+        blocked_column: predicate for personal-data column names; such a column
+            may not appear in any SELECT list except inside COUNT (raises
+            PIIBlockedError)
+        table_columns: column names of a table, used to refuse SELECT * over a
+            table holding a blocked column; None skips that check
     """
     sql = normalize_sql_code(raw_sql)
     if not sql:
@@ -201,6 +266,8 @@ def validate_and_sanitize_sql(
 
     _reject_disallowed_functions(stmt)
     _reject_foreign_schemas(stmt, allowed_schemas)
+    if blocked_column is not None:
+        _reject_blocked_output_columns(stmt, blocked_column, table_columns)
 
     # Optional allowlist of tables. CTE names are query-local, not real tables.
     cte_names = {c.alias_or_name.lower() for c in stmt.find_all(exp.CTE) if c.alias_or_name}

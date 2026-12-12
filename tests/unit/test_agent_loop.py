@@ -897,5 +897,43 @@ class TestProviderPortableMessages(unittest.TestCase):
         )
 
 
+
+class TestPersonalDataGuard(AgentLoopBase):
+    """ADR 0016: the PII output guard runs inside run_sql, before execution."""
+
+    def _ask(self, question, script):
+        self._wire(script)
+        return client.post("/api/query", json={"question": question, "history": []},
+                           headers={"X-API-Key": "test-secret"}).json()
+
+    def _tool_outputs(self):
+        return [m["content"] if isinstance(m, dict) else m.content
+                for m in self.llm.prompts[-1]
+                if (isinstance(m, dict) and m.get("role") == "tool")
+                or isinstance(m, ToolMessage)]
+
+    def test_personal_column_is_refused_before_it_runs(self):
+        with mock.patch("core.services.agent.run_select",
+                        wraps=agent.run_select) as spy:
+            body = self._ask("เบอร์โทรของแต่ละโรงเรียน", [
+                _ai_tool("run_sql", sql="SELECT id, phone FROM schools"),
+                _ai_final("refusal", "ขอโทษครับ ข้อมูลเบอร์โทรเป็นข้อมูลส่วนบุคคล"),
+            ])
+        self.assertEqual(spy.call_count, 0)
+        self.assertEqual(body["answer_type"], "refusal")
+        out = self._tool_outputs()[0]
+        self.assertTrue(out.startswith("SAFETY_REJECTED: PII_BLOCKED"))
+        self.assertIn("refusal", out)
+
+    def test_model_can_rewrite_without_the_column(self):
+        body = self._ask("จำนวนโรงเรียน", [
+            _ai_tool("run_sql", sql="SELECT id, phone FROM schools"),
+            _ai_tool("run_sql", sql="SELECT id, name FROM schools"),
+            _ai_final("result", "มี 1 โรงเรียน"),
+        ])
+        self.assertEqual(body["answer_type"], "result")
+        self.assertEqual(body["row_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

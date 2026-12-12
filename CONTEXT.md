@@ -95,6 +95,9 @@ An Answer that declines the Question — outside the Datasource's scope or disal
 content — stating the reason instead of producing SQL. A Question that is both ambiguous
 and refusal-eligible always gets a Refusal: the refusal check precedes the ambiguity
 check, so Clarification can never be used to negotiate disallowed content.
+Personal data is the one refusal ground the service also enforces in code: a
+query whose result would carry a personal-data column is rejected before it runs
+(ADR 0016), so a Question asking for one ends as a Refusal whatever the model chose.
 
 ### Session
 An ordered conversation between an end user and the service, made of one or more Turns.

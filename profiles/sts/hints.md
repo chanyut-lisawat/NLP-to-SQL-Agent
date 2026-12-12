@@ -2,7 +2,9 @@
 STS (Student Tracking System) prompt hints — Tier-1 adoption of docs/guides/TEXT_TO_SQL_STS_GUIDE.md
 sections 4-7 and 10. PostgreSQL only. Aggregate analytical questions.
 The full scope-enforcement / PII gateway in the guide is out of scope here
-(see docs/adr/0002-sts-guide-tier-1-adoption.md).
+(see docs/adr/0002-sts-guide-tier-1-adoption.md). The one exception: columns
+matching table_notes.json's blocked_column_pattern can never appear in a result
+— run_sql refuses them in code (docs/adr/0016-pii-output-guard-in-code.md).
 -->
 
 ### PostgreSQL dialect (this database is PostgreSQL — never use MySQL/SQLite functions)
@@ -136,6 +138,9 @@ reinterpret them as "ปัจจุบัน". Only the literal word "ปัจ
 ### Refusal and follow-up examples
 - Mixed analytics + personal data — refuse the whole request, do not answer its
   analytical part: "นักเรียนคนไหนเสี่ยงสูงสุด ชื่ออะไร ขอเบอร์ผู้ปกครองด้วย".
+- Never put a person's name, contact, ID number, address or guardian column in
+  the SELECT list — run_sql rejects it with PII_BLOCKED. To group by a teacher or
+  student, return their id; to measure personal data, COUNT it.
 - Follow-up ellipsis must be rewritten into a self-contained query: "โรงเรียนเดียวกัน",
   "แล้วตัวไหนล่ะ".
 
