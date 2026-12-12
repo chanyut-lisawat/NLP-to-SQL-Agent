@@ -11,7 +11,7 @@ Goals:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Iterable, Optional, Sequence
 
 import sqlglot
 from sqlglot import exp
@@ -42,6 +42,31 @@ _DISALLOWED_NODE_TYPES: tuple[type[exp.Expression], ...] = (
     exp.Command,  # e.g. PRAGMA / SHOW / other commands
     exp.Transaction,
 )
+
+# Functions a read-only analytical query never needs: they stall a connection
+# (pg_sleep, sleep, benchmark), change session settings (set_config — it could
+# switch statement_timeout off), read server files or large objects, reach other
+# databases, signal backends, take locks, or allocate unbounded memory. sqlglot
+# parses every one of them as exp.Anonymous, so they are matched by name.
+_DISALLOWED_FUNCTIONS = frozenset({
+    # PostgreSQL
+    "set_config", "current_setting", "pg_read_file", "pg_read_binary_file",
+    "pg_ls_dir", "pg_stat_file", "pg_terminate_backend", "pg_cancel_backend",
+    "pg_reload_conf", "pg_rotate_logfile", "pg_notify",
+    # MySQL
+    "sleep", "benchmark", "load_file", "get_lock",
+    # SQLite
+    "load_extension", "randomblob", "zeroblob",
+})
+_DISALLOWED_FUNCTION_PREFIXES = (
+    "pg_sleep", "pg_advisory", "pg_try_advisory", "lo_", "dblink",
+    "query_to_xml", "pg_file",
+)
+
+# Schemas an unqualified table name resolves to. A query that names any other
+# schema (or a catalog) could reach tables the allowlist never saw, because the
+# allowlist compares bare table names.
+DEFAULT_ALLOWED_SCHEMAS = frozenset({"public", "main"})
 
 
 def _parse_single_statement(sql: str, dialect: str) -> exp.Expression:
@@ -91,16 +116,52 @@ def _ensure_limit(stmt: exp.Expression, max_limit: int) -> tuple[exp.Expression,
         query.set("limit", exp.Limit(expression=exp.Literal.number(max_limit)))
         return stmt, max_limit
 
-    # Clamp numeric limits if possible; if not numeric, keep it but do not exceed max by injecting is hard.
-    try:
-        limit_value = int(limit_exp.expression.name)  # type: ignore[union-attr]
-    except Exception:
-        return stmt, None
+    # Only a plain integer literal can be trusted to bound the rows. Anything
+    # else — LIMIT ALL, LIMIT (SELECT ...), LIMIT 400 + 600, FETCH FIRST ... —
+    # is replaced by the cap instead of being left to evaluate at run time.
+    # OFFSET is a separate argument and is kept.
+    if isinstance(limit_exp, exp.Limit):
+        value_exp = limit_exp.expression
+    elif isinstance(limit_exp, exp.Fetch) and not _fetch_is_percent(limit_exp):
+        value_exp = limit_exp.args.get("count")
+    else:
+        value_exp = None
 
-    if limit_value > max_limit:
-        limit_exp.set("expression", exp.Literal.number(max_limit))
-        return stmt, max_limit
+    if isinstance(value_exp, exp.Literal) and value_exp.is_int:
+        limit_value = min(int(value_exp.name), max_limit)
+    else:
+        limit_value = max_limit
+    query.set("limit", exp.Limit(expression=exp.Literal.number(limit_value)))
     return stmt, limit_value
+
+
+def _fetch_is_percent(fetch: exp.Fetch) -> bool:
+    options = fetch.args.get("limit_options")
+    return bool(options is not None and options.args.get("percent"))
+
+
+def _function_name(node: exp.Expression) -> str:
+    if isinstance(node, exp.Anonymous):
+        return (node.name or "").lower()
+    return ""
+
+
+def _reject_disallowed_functions(stmt: exp.Expression) -> None:
+    for node in stmt.find_all(exp.Anonymous):
+        name = _function_name(node)
+        if name in _DISALLOWED_FUNCTIONS or name.startswith(_DISALLOWED_FUNCTION_PREFIXES):
+            raise SQLSafetyError(f"Function not allowed: {name}")
+
+
+def _reject_foreign_schemas(stmt: exp.Expression, allowed_schemas: Iterable[str]) -> None:
+    allowed = {s.lower() for s in allowed_schemas}
+    for table in stmt.find_all(exp.Table):
+        if table.catalog:
+            raise SQLSafetyError(
+                f"Catalog-qualified table not allowed: {table.sql()} — use the bare table name.")
+        if table.db and table.db.lower() not in allowed:
+            raise SQLSafetyError(
+                f"Schema not allowed: {table.db} — use the bare table name.")
 
 
 def validate_and_sanitize_sql(
@@ -109,6 +170,7 @@ def validate_and_sanitize_sql(
     dialect: str,
     max_limit: int = 500,
     allowed_tables: Optional[Sequence[str]] = None,
+    allowed_schemas: Iterable[str] = DEFAULT_ALLOWED_SCHEMAS,
 ) -> SafeSQL:
     """
     Validate SQL is safe (read-only) and return a sanitized SQL string.
@@ -116,8 +178,10 @@ def validate_and_sanitize_sql(
     Args:
         raw_sql: SQL string from the model
         dialect: 'sqlite' | 'mysql' | 'postgres' (sqlglot dialect names)
-        max_limit: maximum allowed LIMIT (injected if missing)
+        max_limit: maximum allowed LIMIT (injected if missing, clamped if larger,
+            and substituted when it is not a plain integer)
         allowed_tables: optional list of tables that query may reference
+        allowed_schemas: schemas a qualified table name may use
     """
     sql = normalize_sql_code(raw_sql)
     if not sql:
@@ -135,6 +199,9 @@ def validate_and_sanitize_sql(
     if not isinstance(root, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
         raise SQLSafetyError("Only read-only SELECT queries are allowed.")
 
+    _reject_disallowed_functions(stmt)
+    _reject_foreign_schemas(stmt, allowed_schemas)
+
     # Optional allowlist of tables. CTE names are query-local, not real tables.
     cte_names = {c.alias_or_name.lower() for c in stmt.find_all(exp.CTE) if c.alias_or_name}
     tables = tuple(t for t in _extract_tables(stmt) if t.lower() not in cte_names)
@@ -147,11 +214,11 @@ def validate_and_sanitize_sql(
     # Enforce LIMIT
     stmt, limit_value = _ensure_limit(stmt, max_limit=max_limit)
 
+    # The raw SQL is never a fallback: it would run without the LIMIT just set.
     try:
         sanitized_sql = stmt.sql(dialect=dialect)
-    except Exception:
-        # Fallback to original if serialization fails (still safe by checks)
-        sanitized_sql = sql
+    except Exception as e:
+        raise SQLSafetyError(f"SQL could not be re-rendered for dialect={dialect}: {e}") from e
 
     return SafeSQL(sql=sanitized_sql, dialect=dialect, tables=tables, limit=limit_value)
 

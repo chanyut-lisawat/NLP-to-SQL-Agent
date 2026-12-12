@@ -13,9 +13,8 @@ import asyncio
 import logging
 import os
 
-import pandas as pd
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import inspect
 from sqlalchemy.engine import Engine, make_url
 
 from api.dependencies import GlobalStateManager, get_state_manager
@@ -26,6 +25,7 @@ from api.schemas import (
 )
 from core import profile_writer, profiles
 from core.config import settings
+from core.data.database import create_readonly_engine, run_select
 from core.domain.schema_utils import is_denylisted
 from core.domain.sql_safety import SQLSafetyError, validate_and_sanitize_sql
 from core.utils.dialect_transpiler import sqlglot_dialect_name
@@ -77,7 +77,7 @@ def open_datasource(dsn: str):
     here keeps an unreachable datasource from stalling the event loop. The
     engine is disposed when the connection attempt fails.
     """
-    engine = create_engine(dsn, pool_pre_ping=True)
+    engine = create_readonly_engine(dsn, settings.SQL_TIMEOUT_SECONDS)
     try:
         with engine.connect():
             pass
@@ -97,7 +97,7 @@ def run_readonly(db_engine: Engine, sql: str, dialect: str) -> tuple:
     safe = validate_and_sanitize_sql(
         sql, dialect=dialect, max_limit=settings.MAX_SQL_LIMIT
     )
-    dataframe = pd.read_sql(safe.sql, db_engine)
+    dataframe = run_select(db_engine, safe.sql, settings.MAX_SQL_LIMIT)
     return safe.sql, dataframe.to_dict(orient="records")
 
 

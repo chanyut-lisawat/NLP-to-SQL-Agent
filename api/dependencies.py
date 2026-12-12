@@ -5,9 +5,9 @@ from contextlib import suppress
 from typing import Optional
 
 from fastapi import Header, HTTPException
-from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 
+from core.data.database import create_readonly_engine
 from core.services.engine import NLPEngine
 from core.services.query_history import QueryHistoryManager
 from core.config import settings
@@ -36,7 +36,7 @@ class GlobalStateManager:
             logger.warning("DATABASE_URL is not set; /query and /schema will return 503.")
             return None
         try:
-            engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True)
+            engine = create_readonly_engine(settings.DATABASE_URL, settings.SQL_TIMEOUT_SECONDS)
             with engine.connect():
                 pass
             logger.info("Datasource connection established.")

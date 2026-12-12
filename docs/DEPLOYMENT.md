@@ -70,6 +70,16 @@ RESET ROLE;
   `default_transaction_read_only = on`. If a legitimate heavy aggregate needs more
   than 30 s, ask the Supabase owner to raise it for the role.
 
+The service applies its own `SET statement_timeout` (`SQL_TIMEOUT_SECONDS`,
+default 30) on every pool checkout as well. A session may change its own
+`statement_timeout`, so the role-level value alone could be lifted by one query
+and stay lifted on that pooled connection. Re-applying it per checkout returns
+each request to the configured value. `core/domain/sql_safety.py` also rejects
+`set_config`, `pg_sleep*` and similar functions outright. The session-level
+`SET` overrides the role default, so `SQL_TIMEOUT_SECONDS` is the timeout that
+actually applies. Keep it at or below the role's 30 s, and raise both together
+if a legitimate aggregate needs longer.
+
 ### 1d. Send back the connection string
 
 Dashboard → **Project Settings → Database → Connection string → "Session pooler"**

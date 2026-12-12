@@ -35,6 +35,7 @@ from typing import Any, Callable, List, Optional
 import pandas as pd
 
 from core.config import settings
+from core.data.database import run_select
 from core.profiles import load_hints, load_table_notes
 from core.domain.sql_safety import SQLSafetyError, validate_and_sanitize_sql
 from core.services.turn_digest import digest_block
@@ -485,7 +486,7 @@ class _AgentSession:
             safe = validate_and_sanitize_sql(
                 sql, dialect=self.dialect, max_limit=SAMPLE_LIMIT + 1,
                 allowed_tables=self.bundle.all_tables)
-            df = await asyncio.to_thread(pd.read_sql, safe.sql, self.db_engine)
+            df = await asyncio.to_thread(run_select, self.db_engine, safe.sql, SAMPLE_LIMIT + 1)
         except SQLSafetyError as e:
             return f"{_SAFETY_REJECTION_PREFIX}: {e}"
         except Exception as e:
@@ -545,7 +546,7 @@ class _AgentSession:
             # rejection and can correct itself, but nothing ever executes.
             return f"{_SAFETY_REJECTION_PREFIX}: {e}"
         try:
-            df = await asyncio.to_thread(pd.read_sql, safe.sql, self.db_engine)
+            df = await asyncio.to_thread(run_select, self.db_engine, safe.sql, self.max_limit)
         except Exception as e:
             err = f"EXECUTION_ERROR: {str(e)}"
             self.seen_sql[key] = err

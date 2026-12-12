@@ -254,8 +254,8 @@ class TestMechanicalLoopGuards(AgentLoopBase):
 
     def test_duplicate_sql_does_not_hit_the_datasource_twice(self):
         sql = "SELECT id, name FROM schools"
-        with mock.patch("core.services.agent.pd.read_sql",
-                        wraps=agent.pd.read_sql) as spy:
+        with mock.patch("core.services.agent.run_select",
+                        wraps=agent.run_select) as spy:
             body = self._ask([
                 _ai_tool("run_sql", sql=sql),
                 _ai_tool("run_sql", sql="  select id, name  from schools ;"),

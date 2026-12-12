@@ -1,5 +1,4 @@
 import time
-import pandas as pd
 import asyncio
 from types import SimpleNamespace
 from langchain_core.prompts import PromptTemplate
@@ -8,6 +7,7 @@ from sqlalchemy.engine import Engine
 import logging
 
 # Core Imports
+from core.data.database import run_select
 from core.data.rag_store import create_example_store
 from core.domain.sql_safety import validate_and_sanitize_sql
 from core.domain.schema_utils import (
@@ -417,7 +417,7 @@ SQL:"""
                 sql = safe_sql_obj.sql
 
                 # Execution - wrap in thread to not block event loop
-                df = await asyncio.to_thread(pd.read_sql, sql, engine)
+                df = await asyncio.to_thread(run_select, engine, sql, max_limit)
 
                 # Convert DF to dict for JSON serialization
                 result_data = df.to_dict(orient='records')
